@@ -1,0 +1,15 @@
+[project]
+name = "lab1"
+version = "0.1.0"
+description = "Add your description here"
+requires-python = ">=3.10"
+dependencies = [
+    "flask==3.0.0",
+    "redis==5.0.1",
+    "werkzeug==3.0.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+]

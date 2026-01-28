@@ -1,0 +1,445 @@
+\documentclass[12pt,a4paper]{report}
+\usepackage[utf8]{inputenc}
+\usepackage[T2A]{fontenc}
+\usepackage[russian]{babel}
+\usepackage{geometry}
+\usepackage{listings}
+\usepackage{hyperref}
+\usepackage{graphicx}
+\usepackage{parskip}
+
+\geometry{margin=2.5cm}
+\lstset{basicstyle=\ttfamily\small, breaklines=true, frame=single}
+
+\begin{document}
+
+\begin{titlepage}
+  \centering
+  Федеральное государственное автономное учебное учреждение высшего образования\\
+  «Национальный исследовательский университет ИТМО»\\
+  Мегафакультет компьютерных технологий и управления\\
+  Факультет программной инженерии и компьютерной техники\\[1cm]
+  {\Large Лабораторная работа №2}\\
+  по дисциплине\\
+  «Облачные и туманные вычисления»\\[1cm]
+  Выполнил студент группы: P3418\\
+  [Фамилия Имя Отчество]\\
+  Преподаватель: Перл Иван Андреевич\\[1cm]
+  г. Санкт-Петербург\\
+  2025
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+\section{Введение}
+
+\subsection{Цель работы}
+
+Целью данной лабораторной работы является изучение миграции контейнеризованного приложения из Docker Swarm в Kubernetes. В процессе работы осваиваются основные примитивы Kubernetes (Pods, Deployments, Services), декларативный подход к управлению инфраструктурой и механизм Rolling Update для обновления приложений без простоя.
+
+\subsection{Задачи}
+
+\begin{enumerate}
+  \item Трансляция Docker Compose конфигурации в Kubernetes манифесты
+  \item Развёртывание приложения в локальном Kubernetes кластере (Minikube)
+  \item Проверка работы Service Discovery и сетевого взаимодействия
+  \item Выполнение Rolling Update с обновлением версии приложения
+  \item Наблюдение за процессом постепенного обновления подов
+\end{enumerate}
+
+\subsection{Архитектура}
+
+Используется то же двухуровневое приложение из Лабораторной работы №1:
+\begin{itemize}
+  \item \textbf{Frontend} --- Flask-приложение со счётчиком посещений (3 реплики)
+  \item \textbf{Redis} --- база данных для хранения счётчика (1 реплика)
+\end{itemize}
+
+Отличия от Docker Swarm:
+\begin{itemize}
+  \item Явное разделение Deployment (управление репликами) и Service (сетевой доступ)
+  \item Использование NodePort для внешнего доступа
+  \item Liveness и Readiness пробы для проверки здоровья подов
+  \item Декларативное управление через YAML манифесты
+\end{itemize}
+
+\section{Подготовка окружения}
+
+\subsection{Установка Minikube}
+
+Minikube --- локальный Kubernetes кластер для разработки и тестирования.
+
+\begin{lstlisting}
+$ curl -LO https://storage.googleapis.com/minikube/releases/latest/minikube-linux-amd64
+$ sudo install minikube-linux-amd64 /usr/local/bin/minikube
+\end{lstlisting}
+
+\subsection{Запуск Minikube}
+
+\begin{lstlisting}
+$ minikube start --driver=docker
+\end{lstlisting}
+
+Результат:
+\begin{lstlisting}
+* minikube v1.37.0 on Ubuntu 22.04 (kvm/amd64)
+* Using the docker driver based on user configuration
+* Starting "minikube" primary control-plane node in "minikube" cluster
+* Pulling base image v0.0.48 ...
+* Downloading Kubernetes v1.34.0 preload ...
+* Configuring bridge CNI (Container Networking Interface) ...
+* Verifying Kubernetes components...
+* Done! kubectl is now configured to use "minikube" cluster and "default" namespace
+\end{lstlisting}
+
+\section{Создание Kubernetes манифестов}
+
+\subsection{Redis Deployment}
+
+Файл \texttt{k8s/redis-deployment.yaml}:
+
+\begin{lstlisting}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  labels:
+    app: redis
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      containers:
+      - name: redis
+        image: redis:7-alpine
+        ports:
+        - containerPort: 6379
+        resources:
+          limits:
+            memory: "128Mi"
+            cpu: "250m"
+          requests:
+            memory: "64Mi"
+            cpu: "100m"
+\end{lstlisting}
+
+\subsection{Redis Service}
+
+Файл \texttt{k8s/redis-service.yaml}:
+
+\begin{lstlisting}
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  labels:
+    app: redis
+spec:
+  type: ClusterIP
+  ports:
+  - port: 6379
+    targetPort: 6379
+    protocol: TCP
+  selector:
+    app: redis
+\end{lstlisting}
+
+Service типа \texttt{ClusterIP} обеспечивает внутрикластерный доступ к Redis. Frontend обращается к нему по имени \texttt{redis}.
+
+\subsection{Frontend Deployment (v1)}
+
+Файл \texttt{k8s/frontend-deployment.yaml}:
+
+\begin{lstlisting}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  labels:
+    app: frontend
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: frontend
+  template:
+    metadata:
+      labels:
+        app: frontend
+    spec:
+      containers:
+      - name: frontend
+        image: shop-frontend:v1
+        imagePullPolicy: Never
+        ports:
+        - containerPort: 5000
+        env:
+        - name: REDIS_HOST
+          value: "redis"
+        - name: REDIS_PORT
+          value: "6379"
+        - name: APP_VERSION
+          value: "v1"
+        - name: BG_COLOR
+          value: "#ffffff"
+        resources:
+          limits:
+            memory: "256Mi"
+            cpu: "500m"
+          requests:
+            memory: "128Mi"
+            cpu: "250m"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 5000
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 5000
+          initialDelaySeconds: 3
+          periodSeconds: 5
+\end{lstlisting}
+
+Ключевые особенности:
+\begin{itemize}
+  \item \texttt{imagePullPolicy: Never} --- использование локальных образов
+  \item \texttt{livenessProbe} --- перезапуск пода при сбое
+  \item \texttt{readinessProbe} --- исключение пода из балансировки при неготовности
+  \item Лимиты ресурсов для предотвращения перегрузки узлов
+\end{itemize}
+
+\subsection{Frontend Service}
+
+Файл \texttt{k8s/frontend-service.yaml}:
+
+\begin{lstlisting}
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  labels:
+    app: frontend
+spec:
+  type: NodePort
+  ports:
+  - port: 5000
+    targetPort: 5000
+    nodePort: 30080
+    protocol: TCP
+  selector:
+    app: frontend
+\end{lstlisting}
+
+Service типа \texttt{NodePort} открывает доступ к приложению снаружи кластера на порту 30080.
+
+\section{Развёртывание приложения}
+
+\subsection{Сборка образов}
+
+Образы собираются в Docker окружении Minikube:
+
+\begin{lstlisting}
+$ eval $(minikube docker-env)
+$ docker build -t shop-frontend:v1 .
+\end{lstlisting}
+
+Результат:
+\begin{lstlisting}
+[+] Building 8.4s (10/10) FINISHED
+ => [1/5] FROM docker.io/library/python:3.11-slim
+ => [2/5] WORKDIR /app
+ => [3/5] COPY requirements.txt .
+ => [4/5] RUN pip install --no-cache-dir -r requirements.txt
+ => [5/5] COPY app.py .
+ => exporting to image
+ => naming to docker.io/library/shop-frontend:v1
+\end{lstlisting}
+
+\subsection{Применение манифестов}
+
+\begin{lstlisting}
+$ kubectl apply -f k8s/redis-deployment.yaml -f k8s/redis-service.yaml \
+                -f k8s/frontend-deployment.yaml -f k8s/frontend-service.yaml
+\end{lstlisting}
+
+Результат:
+\begin{lstlisting}
+deployment.apps/redis created
+service/redis created
+deployment.apps/frontend created
+service/frontend created
+\end{lstlisting}
+
+\subsection{Проверка состояния}
+
+\begin{lstlisting}
+$ kubectl get pods,svc,deployments
+\end{lstlisting}
+
+Результат:
+\begin{lstlisting}
+NAME                           READY   STATUS    RESTARTS   AGE
+pod/frontend-5d89dbd48-45tqh   1/1     Running   0          32s
+pod/frontend-5d89dbd48-vml8j   1/1     Running   0          32s
+pod/frontend-5d89dbd48-w226g   1/1     Running   0          32s
+pod/redis-5498bc87f5-lhhqd     1/1     Running   0          32s
+
+NAME                 TYPE        CLUSTER-IP      EXTERNAL-IP   PORT(S)          AGE
+service/frontend     NodePort    10.101.62.194   <none>        5000:30080/TCP   32s
+service/kubernetes   ClusterIP   10.96.0.1       <none>        443/TCP          37s
+service/redis        ClusterIP   10.98.148.4     <none>        6379/TCP         32s
+
+NAME                       READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/frontend   3/3     3            3           32s
+deployment.apps/redis      1/1     1            1           32s
+\end{lstlisting}
+
+Все 3 реплики frontend и 1 реплика Redis в статусе \texttt{Running}.
+
+\subsection{Получение URL сервиса}
+
+\begin{lstlisting}
+$ minikube service frontend --url
+http://192.168.49.2:30080
+\end{lstlisting}
+
+\subsection{Проверка работы приложения}
+
+\begin{lstlisting}
+$ curl http://192.168.49.2:30080
+\end{lstlisting}
+
+Результат:
+\begin{lstlisting}
+<!DOCTYPE html>
+<html>
+<head>
+<title>Интернет-магазин - Счетчик посещений</title>
+<style>
+body {
+    background-color: #ffffff;
+    font-family: Arial, sans-serif;
+    padding: 20px;
+}
+</style>
+</head>
+<body>
+<h1>Интернет-магазин (Kubernetes)</h1>
+<p>Добро пожаловать! Черная пятница!</p>
+<p>Количество посещений: 1</p>
+<p>Обработано подом: frontend-5d89dbd48-vml8j</p>
+<p>Версия приложения: v1</p>
+</body>
+</html>
+\end{lstlisting}
+
+Приложение работает корректно, счётчик инкрементируется, отображается имя пода и версия v1.
+
+\section{Rolling Update}
+
+\subsection{Подготовка версии v2}
+
+Создан новый манифест \texttt{k8s/frontend-deployment-v2.yaml} с изменениями:
+\begin{itemize}
+  \item \texttt{image: shop-frontend:v2}
+  \item \texttt{APP\_VERSION: "v2"}
+  \item \texttt{BG\_COLOR: "\#e3f2fd"} (голубой фон)
+\end{itemize}
+
+Сборка образа v2:
+\begin{lstlisting}
+$ docker build -t shop-frontend:v2 .
+\end{lstlisting}
+
+\subsection{Применение обновления}
+
+\begin{lstlisting}
+$ kubectl apply -f k8s/frontend-deployment-v2.yaml
+deployment.apps/frontend configured
+\end{lstlisting}
+
+\subsection{Наблюдение за процессом}
+
+\begin{lstlisting}
+$ kubectl rollout status deployment/frontend
+\end{lstlisting}
+
+Результат:
+\begin{lstlisting}
+Waiting for deployment "frontend" rollout to finish: 1 out of 3 new replicas have been updated...
+Waiting for deployment "frontend" rollout to finish: 2 out of 3 new replicas have been updated...
+Waiting for deployment "frontend" rollout to finish: 1 old replicas are pending termination...
+deployment "frontend" successfully rolled out
+\end{lstlisting}
+
+Kubernetes постепенно заменяет старые поды новыми, обеспечивая непрерывную доступность сервиса.
+
+\subsection{Проверка состояния после обновления}
+
+\begin{lstlisting}
+$ kubectl get pods
+\end{lstlisting}
+
+Результат:
+\begin{lstlisting}
+NAME                       READY   STATUS        RESTARTS   AGE
+frontend-5d89dbd48-45tqh   1/1     Terminating   0          68s
+frontend-5d89dbd48-vml8j   1/1     Terminating   0          68s
+frontend-5d89dbd48-w226g   1/1     Terminating   0          68s
+frontend-67588c7bd-52whw   1/1     Running       0          24s
+frontend-67588c7bd-jfvw4   1/1     Running       0          10s
+frontend-67588c7bd-ntvtz   1/1     Running       0          17s
+redis-5498bc87f5-lhhqd     1/1     Running       0          68s
+\end{lstlisting}
+
+Старые поды завершаются, новые работают.
+
+\subsection{Проверка версии v2}
+
+\begin{lstlisting}
+$ curl http://192.168.49.2:30080 | grep -E "(Версия|background-color)"
+\end{lstlisting}
+
+Результат:
+\begin{lstlisting}
+    background-color: #e3f2fd;
+<p>Версия приложения: v2</p>
+\end{lstlisting}
+
+Приложение обновлено до версии v2 с голубым фоном. Обновление прошло без простоя --- во время процесса всегда были доступны работающие поды.
+
+\section{Вывод}
+
+В ходе выполнения лабораторной работы успешно выполнена миграция приложения из Docker Swarm в Kubernetes.
+
+Выполненные этапы:
+\begin{enumerate}
+  \item \textbf{Установка Minikube} --- развёрнут локальный Kubernetes кластер
+  \item \textbf{Трансляция манифестов} --- конфигурация Docker Compose преобразована в Kubernetes Deployments и Services
+  \item \textbf{Развёртывание} --- приложение запущено в кластере с 3 репликами frontend и 1 репликой Redis
+  \item \textbf{Service Discovery} --- frontend обращается к Redis по имени сервиса без явного указания IP
+  \item \textbf{Rolling Update} --- выполнено обновление с v1 на v2 без простоя, Kubernetes постепенно заменил поды
+\end{enumerate}
+
+Освоены ключевые концепции Kubernetes:
+\begin{itemize}
+  \item \textbf{Pods} --- минимальная единица развёртывания, содержащая контейнеры
+  \item \textbf{Deployments} --- декларативное управление репликами и обновлениями
+  \item \textbf{Services} --- абстракция сетевого доступа с балансировкой нагрузки
+  \item \textbf{Probes} --- автоматическая проверка здоровья подов (liveness, readiness)
+  \item \textbf{Rolling Update} --- обновление без простоя с постепенной заменой подов
+\end{itemize}
+
+Kubernetes предоставляет более богатую функциональность по сравнению с Docker Swarm: детальный контроль над жизненным циклом подов, расширенные возможности масштабирования, встроенные механизмы самовосстановления и обновления. Декларативный подход позволяет описать желаемое состояние системы, а Kubernetes автоматически приводит кластер к этому состоянию.
+
+\end{document}

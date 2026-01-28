@@ -1,0 +1,58 @@
+version: '3.8'
+
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: mosquitto
+    ports:
+      - "1883:1883"
+      - "9001:9001"
+    volumes:
+      - ./mosquitto/config:/mosquitto/config
+      - mosquitto-data:/mosquitto/data
+      - mosquitto-log:/mosquitto/log
+    networks:
+      - factory-net
+    restart: unless-stopped
+
+  fog:
+    build: ./fog
+    container_name: fog-gateway
+    networks:
+      - factory-net
+    depends_on:
+      - mosquitto
+    restart: unless-stopped
+    environment:
+      - MQTT_BROKER=mosquitto
+
+  sensor:
+    build: ./sensor
+    container_name: sensor-1
+    networks:
+      - factory-net
+    depends_on:
+      - mosquitto
+    restart: unless-stopped
+    environment:
+      - MQTT_BROKER=mosquitto
+      - SENSOR_ID=sensor-1
+
+  cloud:
+    build: ./cloud
+    container_name: cloud-service
+    networks:
+      - factory-net
+    depends_on:
+      - mosquitto
+    restart: unless-stopped
+    environment:
+      - MQTT_BROKER=mosquitto
+
+networks:
+  factory-net:
+    driver: bridge
+
+volumes:
+  mosquitto-data:
+  mosquitto-log:

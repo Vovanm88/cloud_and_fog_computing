@@ -1,0 +1,469 @@
+\documentclass[12pt,a4paper]{report}
+\usepackage[utf8]{inputenc}
+\usepackage[T2A]{fontenc}
+\usepackage[russian]{babel}
+\usepackage{geometry}
+\usepackage{listings}
+\usepackage{hyperref}
+\usepackage{graphicx}
+\usepackage{parskip}
+
+\geometry{margin=2.5cm}
+\lstset{basicstyle=\ttfamily\small, breaklines=true, frame=single}
+
+\begin{document}
+
+\begin{titlepage}
+  \centering
+  Федеральное государственное автономное учебное учреждение высшего образования\\
+  «Национальный исследовательский университет ИТМО»\\
+  Мегафакультет компьютерных технологий и управления\\
+  Факультет программной инженерии и компьютерной техники\\[1cm]
+  {\Large Лабораторная работа №1}\\
+  по дисциплине\\
+  «Облачные и туманные вычисления»\\[1cm]
+  Выполнил студент группы: P3418\\
+  [Фамилия Имя Отчество]\\
+  Преподаватель: Перл Иван Андреевич\\[1cm]
+  г. Санкт-Петербург\\
+  2025
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+\section{Введение}
+
+\subsection{Цель работы}
+
+Целью данной лабораторной работы является практическое освоение технологий контейнеризации и оркестрации на примере Docker и Docker Swarm. В ходе выполнения работы изучается переход от локального запуска контейнеров к развёртыванию отказоустойчивого кластера с возможностью горизонтального масштабирования.
+
+\subsection{Сценарий}
+
+Рассматривается ситуация, в которой DevOps-инженер интернет-магазина должен обеспечить стабильную работу системы в условиях повышенной нагрузки (например, во время распродажи «Чёрная пятница»). Для достижения этой цели необходимо реализовать масштабируемую архитектуру с автоматическим восстановлением после сбоев.
+
+\subsection{Архитектура приложения}
+
+Разрабатываемое приложение представляет собой двухуровневую систему:
+\begin{itemize}
+  \item \textbf{Frontend} --- веб-приложение на базе фреймворка Flask (Python), отображающее страницу со счётчиком посещений;
+  \item \textbf{Backend} --- хранилище данных Redis, используемое для персистентного хранения значения счётчика.
+\end{itemize}
+
+Взаимодействие между компонентами осуществляется посредством встроенного механизма Service Discovery, предоставляемого Docker. Frontend-приложение обращается к Redis по символическому имени сервиса (\texttt{redis}), что исключает необходимость явного указания IP-адресов.
+
+\section{Контейнеризация приложения}
+
+\subsection{Исходный код Flask-приложения}
+
+Файл \texttt{app.py} содержит реализацию веб-приложения:
+
+\begin{lstlisting}[language=Python]
+from flask import Flask
+import redis
+import os
+
+app = Flask(__name__)
+
+redis_host = os.environ.get('REDIS_HOST', 'redis')
+redis_port = int(os.environ.get('REDIS_PORT', 6379))
+cache = redis.Redis(host=redis_host, port=redis_port, decode_responses=True)
+
+@app.route('/')
+def hello():
+    count = cache.incr('hits')
+    hostname = os.environ.get('HOSTNAME', 'unknown')
+    return f'''<!DOCTYPE html>...'''
+
+@app.route('/health')
+def health():
+    try:
+        cache.ping()
+        return 'OK', 200
+    except redis.ConnectionError:
+        return 'Redis connection failed', 500
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=5000, debug=False)
+\end{lstlisting}
+
+Приложение получает параметры подключения к Redis из переменных окружения. Эндпоинт \texttt{/health} предназначен для проверки работоспособности сервиса (доступность Redis).
+
+\subsection{Зависимости проекта}
+
+Файл \texttt{requirements.txt}:
+\begin{lstlisting}
+flask==3.0.0
+redis==5.0.1
+werkzeug==3.0.1
+\end{lstlisting}
+
+\subsection{Сборка Docker-образа}
+
+Dockerfile:
+
+\begin{lstlisting}
+FROM python:3.11-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY app.py .
+EXPOSE 5000
+CMD ["python", "app.py"]
+\end{lstlisting}
+
+В качестве базового образа используется \texttt{python:3.11-slim}. Установка зависимостей выполняется до копирования исходного кода для оптимизации кэширования слоёв.
+
+Сборка:
+\begin{lstlisting}
+$ docker build -t shop-frontend:latest .
+\end{lstlisting}
+
+Результат сборки:
+\begin{lstlisting}
+[+] Building 30.3s (10/10) FINISHED
+ => [internal] load build definition from Dockerfile
+ => [internal] load metadata for docker.io/library/python:3.11-slim
+ => [1/5] FROM docker.io/library/python:3.11-slim
+ => [2/5] WORKDIR /app
+ => [3/5] COPY requirements.txt .
+ => [4/5] RUN pip install --no-cache-dir -r requirements.txt
+ => [5/5] COPY app.py .
+ => exporting to image
+ => naming to docker.io/library/shop-frontend:latest
+
+$ docker images | grep shop-frontend
+shop-frontend   latest    03b25982a95f   142MB
+\end{lstlisting}
+
+\section{Локальный запуск с Docker Compose}
+
+\subsection{Конфигурация docker-compose.yml}
+
+\begin{lstlisting}
+services:
+  frontend:
+    build: .
+    image: shop-frontend:latest
+    ports:
+      - "5000:5000"
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    depends_on:
+      - redis
+    networks:
+      - shop-network
+
+  redis:
+    image: redis:7-alpine
+    volumes:
+      - redis-data:/data
+    networks:
+      - shop-network
+
+networks:
+  shop-network:
+    driver: bridge
+
+volumes:
+  redis-data:
+\end{lstlisting}
+
+Используется сетевой драйвер \texttt{bridge} для связности контейнеров на одном хосте. Frontend и Redis видят друг друга по имени сервиса в сети \texttt{shop-network}.
+
+\subsection{Запуск и проверка}
+
+\begin{lstlisting}
+$ docker compose up -d
+\end{lstlisting}
+
+Результат запуска:
+\begin{lstlisting}
+ Network lab1_shop-network  Creating
+ Network lab1_shop-network  Created
+ Container lab1-redis-1  Creating
+ Container lab1-redis-1  Created
+ Container lab1-frontend-1  Creating
+ Container lab1-frontend-1  Created
+ Container lab1-redis-1  Starting
+ Container lab1-redis-1  Started
+ Container lab1-frontend-1  Starting
+ Container lab1-frontend-1  Started
+\end{lstlisting}
+
+Проверка состояния контейнеров:
+\begin{lstlisting}
+$ docker compose ps
+NAME              IMAGE                  STATUS         PORTS
+lab1-frontend-1   shop-frontend:latest   Up 4 seconds   0.0.0.0:5000->5000/tcp
+lab1-redis-1      redis:7-alpine         Up 4 seconds   6379/tcp
+\end{lstlisting}
+
+Проверка работы приложения:
+\begin{lstlisting}
+$ curl http://localhost:5000
+<!DOCTYPE html>
+<html>
+<head>
+<title>Интернет-магазин - Счетчик посещений</title>
+</head>
+<body>
+<h1>Интернет-магазин</h1>
+<p>Добро пожаловать! Черная пятница!</p>
+<p>Количество посещений: 3</p>
+<p>Обработано контейнером: 1f255363ae84</p>
+</body>
+</html>
+
+$ curl http://localhost:5000/health
+OK
+\end{lstlisting}
+
+Приложение доступно по \texttt{http://localhost:5000}. Счётчик посещений инкрементируется при каждом обновлении страницы --- frontend и Redis работают совместно.
+
+Остановка Docker Compose перед переходом к Swarm:
+\begin{lstlisting}
+$ docker compose down
+ Container lab1-frontend-1  Stopping
+ Container lab1-frontend-1  Stopped
+ Container lab1-frontend-1  Removing
+ Container lab1-frontend-1  Removed
+ Container lab1-redis-1  Stopping
+ Container lab1-redis-1  Stopped
+ Container lab1-redis-1  Removing
+ Container lab1-redis-1  Removed
+ Network lab1_shop-network  Removing
+ Network lab1_shop-network  Removed
+\end{lstlisting}
+
+\section{Развёртывание в Docker Swarm}
+
+\subsection{Инициализация кластера Swarm}
+
+\begin{lstlisting}
+$ docker swarm init
+\end{lstlisting}
+
+Результат инициализации:
+\begin{lstlisting}
+Swarm initialized: current node (1b15p437hb819dxj78krhgpw9) is now a manager.
+
+To add a worker to this swarm, run the following command:
+
+    docker swarm join --token SWMTKN-1-2a7vmh6tz8v7sq7onaeavs47x...
+
+To add a manager to this swarm, run 'docker swarm join-token manager'
+and follow the instructions.
+\end{lstlisting}
+
+Текущий узел становится manager-узлом Swarm-кластера.
+
+\subsection{Конфигурация docker-stack.yml}
+
+Для развёртывания стека используется отдельный файл с секцией \texttt{deploy}:
+
+\begin{lstlisting}
+services:
+  frontend:
+    image: shop-frontend:latest
+    ports:
+      - "5000:5000"
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    networks:
+      - shop-network
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+        max_attempts: 3
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
+
+  redis:
+    image: redis:7-alpine
+    volumes:
+      - redis-data:/data
+    networks:
+      - shop-network
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+
+networks:
+  shop-network:
+    driver: overlay
+    attachable: true
+
+volumes:
+  redis-data:
+\end{lstlisting}
+
+Отличия от Compose: сеть \texttt{overlay} для межузловой связности, \texttt{deploy} с политикой перезапуска при сбоях и лимитами ресурсов.
+
+\subsection{Развёртывание стека}
+
+\begin{lstlisting}
+$ docker stack deploy -c docker-stack.yml shop
+\end{lstlisting}
+
+Результат развёртывания:
+\begin{lstlisting}
+Creating network shop_shop-network
+Creating service shop_frontend
+Creating service shop_redis
+\end{lstlisting}
+
+Проверка состояния сервисов:
+\begin{lstlisting}
+$ docker stack services shop
+ID             NAME            MODE         REPLICAS   IMAGE                  PORTS
+tfkwezbk96qq   shop_frontend   replicated   1/1        shop-frontend:latest   *:5000->5000/tcp
+5vpz92f3seb1   shop_redis      replicated   1/1        redis:7-alpine
+\end{lstlisting}
+
+Проверка состояния задач:
+\begin{lstlisting}
+$ docker stack ps shop
+ID             NAME              IMAGE                  NODE           DESIRED STATE   CURRENT STATE
+6fsw73dsrd7w   shop_frontend.1   shop-frontend:latest   cpu30062       Running         Running 20 seconds ago
+kbghjeb82qbg   shop_redis.1      redis:7-alpine         cpu30062       Running         Running 20 seconds ago
+\end{lstlisting}
+
+Проверка работы приложения в режиме Swarm:
+\begin{lstlisting}
+$ curl http://localhost:5000
+<!DOCTYPE html>
+<html>
+<head>
+<title>Интернет-магазин - Счетчик посещений</title>
+</head>
+<body>
+<h1>Интернет-магазин</h1>
+<p>Добро пожаловать! Черная пятница!</p>
+<p>Количество посещений: 9</p>
+<p>Обработано контейнером: 848177c0a9db</p>
+</body>
+</html>
+\end{lstlisting}
+
+Сервисы \texttt{shop\_frontend} и \texttt{shop\_redis} в состоянии \texttt{Running}. Приложение отвечает на \texttt{http://localhost:5000} и \texttt{/health}.
+
+\section{Проверка механизма самовосстановления}
+
+Определение идентификатора контейнера frontend:
+\begin{lstlisting}
+$ docker ps --filter "name=shop_frontend"
+CONTAINER ID   IMAGE                  COMMAND           CREATED          STATUS
+848177c0a9db   shop-frontend:latest   "python app.py"   29 seconds ago   Up 28 seconds
+\end{lstlisting}
+
+Принудительная остановка контейнера frontend:
+\begin{lstlisting}
+$ docker kill 848177c0a9db
+848177c0a9db
+\end{lstlisting}
+
+Проверка состояния после убийства контейнера (через 10 секунд):
+\begin{lstlisting}
+$ docker stack ps shop
+ID             NAME                  IMAGE                  DESIRED STATE   CURRENT STATE           ERROR
+yw6r7l9mv8jo   shop_frontend.1       shop-frontend:latest   Running         Preparing 13 seconds ago
+6fsw73dsrd7w    \_ shop_frontend.1   shop-frontend:latest   Shutdown        Failed 13 seconds ago   "task: non-zero exit (137)"
+kbghjeb82qbg   shop_redis.1          redis:7-alpine         Running         Running 45 seconds ago
+\end{lstlisting}
+
+Swarm обнаруживает расхождение между желаемым и фактическим состоянием и автоматически пересоздаёт задачу. В выводе виден старый контейнер со статусом \texttt{Failed} (exit code 137 = SIGKILL) и новый со статусом \texttt{Running}.
+
+Проверка восстановления сервиса:
+\begin{lstlisting}
+$ curl http://localhost:5000/health
+OK
+\end{lstlisting}
+
+Сервис восстановлен автоматически без вмешательства оператора.
+
+\section{Горизонтальное масштабирование}
+
+Увеличение количества реплик frontend до 5:
+\begin{lstlisting}
+$ docker service scale shop_frontend=5
+shop_frontend scaled to 5
+overall progress: 5 out of 5 tasks
+verify: Service shop_frontend converged
+\end{lstlisting}
+
+Проверка состояния сервисов после масштабирования:
+\begin{lstlisting}
+$ docker stack services shop
+ID             NAME            MODE         REPLICAS   IMAGE                  PORTS
+tfkwezbk96qq   shop_frontend   replicated   5/5        shop-frontend:latest   *:5000->5000/tcp
+5vpz92f3seb1   shop_redis      replicated   1/1        redis:7-alpine
+\end{lstlisting}
+
+Проверка состояния всех задач:
+\begin{lstlisting}
+$ docker stack ps shop --filter "desired-state=running"
+ID             NAME              IMAGE                  NODE       DESIRED STATE   CURRENT STATE
+yw6r7l9mv8jo   shop_frontend.1   shop-frontend:latest   cpu30062   Running         Running 41 seconds ago
+wsx6bamufa98   shop_frontend.2   shop-frontend:latest   cpu30062   Running         Running 12 seconds ago
+37djkuqbo4ie   shop_frontend.3   shop-frontend:latest   cpu30062   Running         Running 12 seconds ago
+z4bmsaihi1j9   shop_frontend.4   shop-frontend:latest   cpu30062   Running         Running 12 seconds ago
+exdkjdj4iejs   shop_frontend.5   shop-frontend:latest   cpu30062   Running         Running 12 seconds ago
+kbghjeb82qbg   shop_redis.1      redis:7-alpine         cpu30062   Running         Running about a minute ago
+\end{lstlisting}
+
+Проверка балансировки нагрузки между репликами:
+\begin{lstlisting}
+$ for i in 1 2 3 4 5; do curl -s http://localhost:5000 | grep "Обработано"; done
+<p>Обработано контейнером: 3a594d6238ff</p>
+<p>Обработано контейнером: deb1316b9ee9</p>
+<p>Обработано контейнером: 6ed8fa9128b6</p>
+<p>Обработано контейнером: 0802a605f354</p>
+<p>Обработано контейнером: ad5c677d9d6f</p>
+\end{lstlisting}
+
+Каждый запрос обработан разным контейнером --- балансировка нагрузки работает корректно. Swarm автоматически распределяет входящие запросы между всеми репликами сервиса.
+
+\section{Очистка окружения}
+
+Удаление стека и выход из режима Swarm:
+\begin{lstlisting}
+$ docker stack rm shop
+Removing service shop_frontend
+Removing service shop_redis
+Removing network shop_shop-network
+
+$ docker swarm leave --force
+Node left the swarm.
+\end{lstlisting}
+
+\section{Вывод}
+
+В ходе выполнения лабораторной работы реализовано и развёрнуто двухуровневое приложение (Flask + Redis) с использованием Docker и Docker Swarm.
+
+Выполненные этапы:
+\begin{enumerate}
+  \item \textbf{Контейнеризация} --- создан Dockerfile для Python-приложения, собран образ \texttt{shop-frontend:latest} размером 142MB.
+  \item \textbf{Docker Compose} --- выполнен локальный запуск связки Frontend + Redis, проверена работоспособность приложения и взаимодействие между сервисами.
+  \item \textbf{Docker Swarm} --- инициализирован кластер, развёрнут стек с использованием overlay-сети и политик перезапуска.
+  \item \textbf{Self-healing} --- продемонстрировано автоматическое восстановление сервиса после принудительного завершения контейнера (exit code 137).
+  \item \textbf{Масштабирование} --- количество реплик frontend увеличено до 5, подтверждена корректная балансировка нагрузки между репликами.
+\end{enumerate}
+
+Освоены ключевые механизмы оркестрации контейнеров:
+\begin{itemize}
+  \item \textbf{Service Discovery} --- приложение обращается к Redis по символическому имени \texttt{redis}, без явного указания IP-адресов;
+  \item \textbf{Self-Healing} --- Swarm автоматически пересоздаёт контейнеры при сбоях, обеспечивая соответствие желаемого и фактического состояния;
+  \item \textbf{Load Balancing} --- входящие запросы автоматически распределяются между репликами сервиса.
+\end{itemize}
+
+Применение Docker Swarm позволяет повысить отказоустойчивость и масштабируемость приложения, что критически важно при эксплуатации в условиях высокой нагрузки (сценарий <<Чёрная пятница>>).
+
+\end{document}
